@@ -603,3 +603,115 @@ func TestAnthropicDefaultModel(t *testing.T) {
 		t.Errorf("DefaultModel = %q, want %q", p.config.DefaultModel, "claude-sonnet-4-20250514")
 	}
 }
+
+// TestAnthropicJSONModeForcesTool verifies that JSONMode=true injects a
+// forced tool_choice on the request and that the adapter reads the tool_use
+// block from the response as the completion body. This is the structural fix
+// for fact/entity extraction parse failures when the model would otherwise
+// wrap its JSON output in markdown code fences.
+func TestAnthropicJSONModeForcesTool(t *testing.T) {
+	var gotReq anthropicMessagesRequest
+	srv := newAnthropicTestServer(t, map[string]http.HandlerFunc{
+		"/v1/messages": func(w http.ResponseWriter, r *http.Request) {
+			if err := json.NewDecoder(r.Body).Decode(&gotReq); err != nil {
+				http.Error(w, err.Error(), http.StatusBadRequest)
+				return
+			}
+			// Reply with the tool_use block the model would emit when forced.
+			resp := anthropicMessagesResponse{
+				ID:         "msg_test_tool",
+				Type:       "message",
+				Role:       "assistant",
+				Model:      gotReq.Model,
+				StopReason: "tool_use",
+				Content: []anthropicContentBlock{{
+					Type:  "tool_use",
+					ID:    "toolu_abc",
+					Name:  jsonEmitToolName,
+					Input: json.RawMessage(`{"facts":[{"subject":"Eiffel Tower","predicate":"located_in","object":"Paris"}]}`),
+				}},
+				Usage: anthropicUsage{InputTokens: 12, OutputTokens: 34},
+			}
+			w.Header().Set("Content-Type", "application/json")
+			_ = json.NewEncoder(w).Encode(resp)
+		},
+	})
+	defer srv.Close()
+
+	p := NewAnthropicProvider(AnthropicConfig{
+		APIKey:       "test-key",
+		DefaultModel: "claude-haiku-4-5",
+		BaseURL:      srv.URL,
+	})
+
+	resp, err := p.Complete(context.Background(), &CompletionRequest{
+		Messages: []Message{{Role: "user", Content: "extract facts"}},
+		JSONMode: true,
+	})
+	if err != nil {
+		t.Fatalf("Complete() error = %v", err)
+	}
+
+	// Request must have one tool with the canonical name and a forced
+	// tool_choice pointing at it.
+	if len(gotReq.Tools) != 1 || gotReq.Tools[0].Name != jsonEmitToolName {
+		t.Fatalf("expected single forced %q tool in request; got %+v", jsonEmitToolName, gotReq.Tools)
+	}
+	if gotReq.ToolChoice == nil || gotReq.ToolChoice.Type != "tool" || gotReq.ToolChoice.Name != jsonEmitToolName {
+		t.Fatalf("expected tool_choice {type:tool, name:%q}; got %+v", jsonEmitToolName, gotReq.ToolChoice)
+	}
+
+	// Response content must be the tool_use input, surfaced as clean JSON.
+	wantContent := `{"facts":[{"subject":"Eiffel Tower","predicate":"located_in","object":"Paris"}]}`
+	if resp.Content != wantContent {
+		t.Errorf("Content = %q, want %q", resp.Content, wantContent)
+	}
+	if resp.FinishReason != "tool_use" {
+		t.Errorf("FinishReason = %q, want tool_use", resp.FinishReason)
+	}
+}
+
+// TestAnthropicJSONModeUnsetDoesNotForceTool ensures non-extraction callers
+// still get plain-text completions and never see tools/tool_choice on the
+// wire — the structural change is opt-in via JSONMode only.
+func TestAnthropicJSONModeUnsetDoesNotForceTool(t *testing.T) {
+	var gotReq anthropicMessagesRequest
+	srv := newAnthropicTestServer(t, map[string]http.HandlerFunc{
+		"/v1/messages": func(w http.ResponseWriter, r *http.Request) {
+			_ = json.NewDecoder(r.Body).Decode(&gotReq)
+			resp := anthropicMessagesResponse{
+				ID:         "msg_no_tool",
+				Type:       "message",
+				Role:       "assistant",
+				Model:      gotReq.Model,
+				StopReason: "end_turn",
+				Content: []anthropicContentBlock{{
+					Type: "text", Text: "hello",
+				}},
+			}
+			w.Header().Set("Content-Type", "application/json")
+			_ = json.NewEncoder(w).Encode(resp)
+		},
+	})
+	defer srv.Close()
+
+	p := NewAnthropicProvider(AnthropicConfig{
+		APIKey:       "test-key",
+		DefaultModel: "claude-haiku-4-5",
+		BaseURL:      srv.URL,
+	})
+
+	resp, err := p.Complete(context.Background(), &CompletionRequest{
+		Messages: []Message{{Role: "user", Content: "say hi"}},
+	})
+	if err != nil {
+		t.Fatalf("Complete() error = %v", err)
+	}
+	if len(gotReq.Tools) != 0 || gotReq.ToolChoice != nil {
+		t.Fatalf("expected no tools/tool_choice on non-JSONMode request; got tools=%v, tool_choice=%+v",
+			gotReq.Tools, gotReq.ToolChoice)
+	}
+	if resp.Content != "hello" {
+		t.Errorf("Content = %q, want %q", resp.Content, "hello")
+	}
+}

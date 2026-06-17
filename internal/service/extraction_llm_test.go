@@ -161,6 +161,74 @@ func TestParseFacts_NormalizationWritesBothFields(t *testing.T) {
 	}
 }
 
+// TestStripCodeFence covers the variants we've actually seen from Claude when
+// it ignores the "raw JSON only" instruction in fact/entity extraction prompts.
+func TestStripCodeFence(t *testing.T) {
+	cases := []struct {
+		name string
+		in   string
+		want string
+	}{
+		{"no fence", `{"facts":[]}`, `{"facts":[]}`},
+		{"no fence with whitespace", "  \n{\"x\":1}\n", `{"x":1}`},
+		{"json language tag", "```json\n{\"x\":1}\n```", `{"x":1}`},
+		{"bare fence", "```\n[1,2,3]\n```", `[1,2,3]`},
+		{"single-line fence", "```{\"x\":1}```", `{"x":1}`},
+		{"trailing prose stripped via suffix", "```json\n{\"x\":1}\n```\n", `{"x":1}`},
+		{"leading whitespace before fence", "  \n```json\n{\"facts\":[]}\n```", `{"facts":[]}`},
+		{"no closing fence (truncated stream)", "```json\n{\"x\":1}", `{"x":1}`},
+		{"empty input", "", ""},
+		{"empty after trim", "   \n  ", ""},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := stripCodeFence(tc.in); got != tc.want {
+				t.Errorf("stripCodeFence(%q) = %q, want %q", tc.in, got, tc.want)
+			}
+		})
+	}
+}
+
+// TestParseFacts_FromMarkdownFencedResponse covers the production failure
+// mode: Claude (haiku via OAuth proxy) returns the fact array wrapped in a
+// ```json fence despite the prompt's "no markdown fences" instruction, and
+// the parser previously errored with `invalid character '` + "`" + `'`.
+// With stripCodeFence applied this now parses cleanly.
+func TestParseFacts_FromMarkdownFencedResponse(t *testing.T) {
+	raw := "```json\n[" +
+		`{"fact":"Paris is the capital of France"},` +
+		`{"fact":"The Eiffel Tower is in Paris"}` +
+		"]\n```"
+	facts, partial, err := parseFacts(raw)
+	if err != nil {
+		t.Fatalf("parseFacts on fenced input should succeed; got err=%v", err)
+	}
+	if partial {
+		t.Errorf("partialRecovery=true on clean fenced input; want false")
+	}
+	if len(facts) != 2 {
+		t.Fatalf("expected 2 facts; got %d", len(facts))
+	}
+}
+
+// TestParseEntities_FromMarkdownFencedResponse is the entity-side mirror.
+func TestParseEntities_FromMarkdownFencedResponse(t *testing.T) {
+	raw := "```json\n{" +
+		`"entities":[{"name":"Paris","type":"city"}],` +
+		`"relationships":[]` +
+		"}\n```"
+	result, partial, err := parseEntities(raw)
+	if err != nil {
+		t.Fatalf("parseEntities on fenced input should succeed; got err=%v", err)
+	}
+	if partial {
+		t.Errorf("partialRecovery=true on clean fenced input; want false")
+	}
+	if result == nil || len(result.Entities) != 1 || result.Entities[0].Name != "Paris" {
+		t.Fatalf("expected single entity Paris; got %+v", result)
+	}
+}
+
 func TestExtractionFailure_ErrorAndAs(t *testing.T) {
 	fail := &ExtractionFailure{
 		Phase:        ExtractionPhaseFact,

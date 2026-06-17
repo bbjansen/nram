@@ -81,13 +81,36 @@ type anthropicMessage struct {
 // is `any` because the Anthropic API accepts either a plain string or an array
 // of content blocks (used to attach cache_control to the system prefix).
 type anthropicMessagesRequest struct {
-	Model         string             `json:"model"`
-	MaxTokens     int                `json:"max_tokens"`
-	System        any                `json:"system,omitempty"`
-	Messages      []anthropicMessage `json:"messages"`
-	Temperature   *float64           `json:"temperature,omitempty"`
-	StopSequences []string           `json:"stop_sequences,omitempty"`
+	Model         string               `json:"model"`
+	MaxTokens     int                  `json:"max_tokens"`
+	System        any                  `json:"system,omitempty"`
+	Messages      []anthropicMessage   `json:"messages"`
+	Temperature   *float64             `json:"temperature,omitempty"`
+	StopSequences []string             `json:"stop_sequences,omitempty"`
+	Tools         []anthropicTool      `json:"tools,omitempty"`
+	ToolChoice    *anthropicToolChoice `json:"tool_choice,omitempty"`
 }
+
+// anthropicTool describes a tool the model may call. nram uses this only to
+// force structured JSON output via `tool_choice` when JSONMode is requested;
+// it does not expose general tool-use to callers.
+type anthropicTool struct {
+	Name        string         `json:"name"`
+	Description string         `json:"description,omitempty"`
+	InputSchema map[string]any `json:"input_schema"`
+}
+
+// anthropicToolChoice forces (or biases) the model toward a specific tool.
+// With Type="tool" and a Name, the model MUST emit a tool_use block for that
+// tool — Anthropic's equivalent of OpenAI's response_format:json_object.
+type anthropicToolChoice struct {
+	Type string `json:"type"`
+	Name string `json:"name,omitempty"`
+}
+
+// jsonEmitToolName is the synthetic tool used to coerce a JSON response. It
+// is never executed; we read the tool_use input as the response body.
+const jsonEmitToolName = "emit_json"
 
 // anthropicCacheControl marks a content block as cacheable.
 type anthropicCacheControl struct {
@@ -103,9 +126,14 @@ type anthropicSystemBlock struct {
 }
 
 // anthropicContentBlock is a single block in the response content array.
+// `tool_use` blocks carry the structured-output payload when JSONMode is set;
+// we ignore Name/ID for any tool other than jsonEmitToolName.
 type anthropicContentBlock struct {
-	Type string `json:"type"`
-	Text string `json:"text,omitempty"`
+	Type  string          `json:"type"`
+	Text  string          `json:"text,omitempty"`
+	ID    string          `json:"id,omitempty"`
+	Name  string          `json:"name,omitempty"`
+	Input json.RawMessage `json:"input,omitempty"`
 }
 
 // anthropicUsage is the token usage block returned by the Anthropic API.
@@ -198,17 +226,46 @@ func (p *AnthropicProvider) Complete(ctx context.Context, req *CompletionRequest
 	if len(req.Stop) > 0 {
 		body.StopSequences = req.Stop
 	}
+	if req.JSONMode {
+		// Anthropic's Messages API has no response_format flag. Forcing a
+		// single tool_use call is the documented way to coerce a structured
+		// JSON response — the model MUST emit a tool_use block matching the
+		// schema, and we read its `input` as the response body. The schema is
+		// intentionally generic (object, additional properties allowed) so the
+		// existing extraction prompts decide the shape.
+		body.Tools = []anthropicTool{{
+			Name:        jsonEmitToolName,
+			Description: "Emit the structured response as a JSON object. The arguments to this tool ARE the response.",
+			InputSchema: map[string]any{
+				"type":                 "object",
+				"additionalProperties": true,
+			},
+		}}
+		body.ToolChoice = &anthropicToolChoice{
+			Type: "tool",
+			Name: jsonEmitToolName,
+		}
+	}
 
 	var msgResp anthropicMessagesResponse
 	if err := p.doRequest(ctx, http.MethodPost, "/v1/messages", body, &msgResp); err != nil {
 		return nil, fmt.Errorf("anthropic: completion request failed: %w", err)
 	}
 
-	// Extract text from content blocks.
+	// Extract content from response blocks. When JSONMode is set the model
+	// returns a tool_use block whose `input` is the structured JSON payload;
+	// we surface that as the response body so callers see clean JSON with no
+	// markdown fences. Plain text blocks (the non-JSONMode path) are
+	// concatenated as before.
 	var content strings.Builder
 	for _, block := range msgResp.Content {
-		if block.Type == "text" {
+		switch block.Type {
+		case "text":
 			content.WriteString(block.Text)
+		case "tool_use":
+			if block.Name == jsonEmitToolName && len(block.Input) > 0 {
+				content.Write(block.Input)
+			}
 		}
 	}
 

@@ -730,12 +730,17 @@ func TestParseFacts_CleanJSON(t *testing.T) {
 }
 
 func TestParseFacts_MarkdownFenced(t *testing.T) {
-	// With JSON mode enabled, LLM output should never contain markdown fences.
-	// The parser no longer strips fences; recovery rejects non-JSON prefixes.
+	// Defensive: providers that don't honor JSONMode (or models that ignore
+	// the "raw JSON only" instruction) sometimes wrap output in ```json
+	// fences. The parser now strips a leading fence before json.Unmarshal so
+	// the existing array shape continues to parse cleanly.
 	input := "```json\n[{\"fact\":\"Fenced fact\",\"confidence\":0.85}]\n```"
-	_, _, err := parseFacts(input)
-	if err == nil {
-		t.Error("expected error for markdown-fenced input")
+	facts, _, err := parseFacts(input)
+	if err != nil {
+		t.Fatalf("expected fenced input to parse cleanly; got err=%v", err)
+	}
+	if len(facts) != 1 || facts[0].text() != "Fenced fact" {
+		t.Fatalf("expected one fact \"Fenced fact\"; got %+v", facts)
 	}
 }
 
@@ -779,10 +784,16 @@ func TestParseEntities_CleanJSON(t *testing.T) {
 }
 
 func TestParseEntities_MarkdownFenced(t *testing.T) {
+	// Defensive: as for facts, accept fenced input from non-compliant
+	// providers/models. stripCodeFence removes the leading/trailing fence
+	// before json.Unmarshal so the structured shape parses cleanly.
 	input := "```json\n{\"entities\":[{\"name\":\"Python\",\"type\":\"tech\",\"properties\":{}}],\"relationships\":[]}\n```"
-	_, _, err := parseEntities(input)
-	if err == nil {
-		t.Error("expected error for markdown-fenced input")
+	result, _, err := parseEntities(input)
+	if err != nil {
+		t.Fatalf("expected fenced input to parse cleanly; got err=%v", err)
+	}
+	if result == nil || len(result.Entities) != 1 || result.Entities[0].Name != "Python" {
+		t.Fatalf("expected single entity Python; got %+v", result)
 	}
 }
 

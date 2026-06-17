@@ -278,7 +278,7 @@ func ExtractEntitiesLLM(
 // through to longest-valid-prefix recovery on truncation. Recovered facts
 // are deduped case-insensitively to defeat degenerate-loop output.
 func parseFacts(raw string) (facts []ExtractedFact, partialRecovery bool, err error) {
-	raw = strings.TrimSpace(raw)
+	raw = stripCodeFence(raw)
 	if raw == "" {
 		return nil, false, nil
 	}
@@ -335,7 +335,7 @@ func parseFacts(raw string) (facts []ExtractedFact, partialRecovery bool, err er
 // "relationships" keys independently: a truncation that severs the
 // "relationships" array still recovers all complete "entities" entries.
 func parseEntities(raw string) (result *EntityExtractionResult, partialRecovery bool, err error) {
-	raw = strings.TrimSpace(raw)
+	raw = stripCodeFence(raw)
 	if raw == "" {
 		return &EntityExtractionResult{}, false, nil
 	}
@@ -557,4 +557,29 @@ func streamRelationArray(dec *json.Decoder) []ExtractedRelation {
 		out = append(out, r)
 	}
 	return out
+}
+
+// stripCodeFence trims surrounding whitespace and removes a leading
+// triple-backtick fence (with optional language tag like ```json) and a
+// matching trailing ``` fence. It defends parseFacts/parseEntities against
+// providers that wrap JSON in Markdown despite the prompt's "raw JSON only"
+// instruction (Anthropic without forced tool_use is the canonical offender,
+// but the same protection covers Ollama/OpenRouter routes that flip the
+// behaviour model-by-model). Inputs without a fence are returned trimmed.
+func stripCodeFence(s string) string {
+	s = strings.TrimSpace(s)
+	if !strings.HasPrefix(s, "```") {
+		return s
+	}
+	// Drop the opening fence line, which may carry a language hint.
+	nl := strings.IndexByte(s, '\n')
+	if nl < 0 {
+		// Single-line fenced payload like ```{"x":1}``` — strip both ends.
+		body := strings.TrimPrefix(s, "```")
+		body = strings.TrimSuffix(body, "```")
+		return strings.TrimSpace(body)
+	}
+	body := strings.TrimSpace(s[nl+1:])
+	body = strings.TrimSuffix(body, "```")
+	return strings.TrimSpace(body)
 }
