@@ -231,13 +231,17 @@ func (p *AnthropicProvider) Complete(ctx context.Context, req *CompletionRequest
 		// single tool_use call is the documented way to coerce a structured
 		// JSON response — the model MUST emit a tool_use block matching the
 		// schema, and we read its `input` as the response body. The schema is
-		// intentionally generic (object, additional properties allowed) so the
-		// existing extraction prompts decide the shape.
+		// intentionally generic (object, empty properties map, additional
+		// properties allowed) so the existing extraction prompts decide the
+		// shape. The empty `properties: {}` map is harmless on the canonical
+		// Anthropic API and avoids a 400 on stricter Anthropic-compatible
+		// relays that require the key to be present.
 		body.Tools = []anthropicTool{{
 			Name:        jsonEmitToolName,
 			Description: "Emit the structured response as a JSON object. The arguments to this tool ARE the response.",
 			InputSchema: map[string]any{
 				"type":                 "object",
+				"properties":           map[string]any{},
 				"additionalProperties": true,
 			},
 		}}
@@ -254,17 +258,23 @@ func (p *AnthropicProvider) Complete(ctx context.Context, req *CompletionRequest
 
 	// Extract content from response blocks. When JSONMode is set the model
 	// returns a tool_use block whose `input` is the structured JSON payload;
-	// we surface that as the response body so callers see clean JSON with no
-	// markdown fences. Plain text blocks (the non-JSONMode path) are
-	// concatenated as before.
+	// we surface that EXCLUSIVELY as the response body so callers see clean
+	// JSON with no markdown fences. Any leading text block (a model
+	// preamble like "Sure, here you go:") is dropped — concatenating it onto
+	// the JSON would defeat the whole point. Plain text blocks (the
+	// non-JSONMode path) are concatenated as before.
 	var content strings.Builder
-	for _, block := range msgResp.Content {
-		switch block.Type {
-		case "text":
-			content.WriteString(block.Text)
-		case "tool_use":
-			if block.Name == jsonEmitToolName && len(block.Input) > 0 {
+	if req.JSONMode {
+		for _, block := range msgResp.Content {
+			if block.Type == "tool_use" && block.Name == jsonEmitToolName && len(block.Input) > 0 {
 				content.Write(block.Input)
+				break
+			}
+		}
+	} else {
+		for _, block := range msgResp.Content {
+			if block.Type == "text" {
+				content.WriteString(block.Text)
 			}
 		}
 	}

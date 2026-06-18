@@ -278,7 +278,7 @@ func ExtractEntitiesLLM(
 // through to longest-valid-prefix recovery on truncation. Recovered facts
 // are deduped case-insensitively to defeat degenerate-loop output.
 func parseFacts(raw string) (facts []ExtractedFact, partialRecovery bool, err error) {
-	raw = stripCodeFence(raw)
+	raw = StripCodeFence(raw)
 	if raw == "" {
 		return nil, false, nil
 	}
@@ -335,7 +335,7 @@ func parseFacts(raw string) (facts []ExtractedFact, partialRecovery bool, err er
 // "relationships" keys independently: a truncation that severs the
 // "relationships" array still recovers all complete "entities" entries.
 func parseEntities(raw string) (result *EntityExtractionResult, partialRecovery bool, err error) {
-	raw = stripCodeFence(raw)
+	raw = StripCodeFence(raw)
 	if raw == "" {
 		return &EntityExtractionResult{}, false, nil
 	}
@@ -559,14 +559,23 @@ func streamRelationArray(dec *json.Decoder) []ExtractedRelation {
 	return out
 }
 
-// stripCodeFence trims surrounding whitespace and removes a leading
+// StripCodeFence trims surrounding whitespace and removes a leading
 // triple-backtick fence (with optional language tag like ```json) and a
-// matching trailing ``` fence. It defends parseFacts/parseEntities against
-// providers that wrap JSON in Markdown despite the prompt's "raw JSON only"
-// instruction (Anthropic without forced tool_use is the canonical offender,
-// but the same protection covers Ollama/OpenRouter routes that flip the
-// behaviour model-by-model). Inputs without a fence are returned trimmed.
-func stripCodeFence(s string) string {
+// matching trailing ``` fence. Trailing prose after the closing fence is
+// also discarded — the closing fence is located by LastIndex so a model
+// that emits "Here you go:\n```json\n{...}\n```\nLet me know if…" still
+// yields just `{...}`.
+//
+// Use it anywhere extraction-style JSON output is parsed from an LLM
+// response: parseFacts / parseEntities, the dreaming alignment/novelty/
+// contradictions parsers, the enrichment conflict and ingestion-decision
+// parsers, and the admin test-prompt endpoint. Defends against providers
+// that ignore the "raw JSON only" prompt instruction (Anthropic without
+// forced tool_use is the canonical offender, but Ollama/OpenRouter flip
+// behaviour model-by-model).
+//
+// Inputs without a fence are returned trimmed.
+func StripCodeFence(s string) string {
 	s = strings.TrimSpace(s)
 	if !strings.HasPrefix(s, "```") {
 		return s
@@ -579,7 +588,9 @@ func stripCodeFence(s string) string {
 		body = strings.TrimSuffix(body, "```")
 		return strings.TrimSpace(body)
 	}
-	body := strings.TrimSpace(s[nl+1:])
-	body = strings.TrimSuffix(body, "```")
+	body := s[nl+1:]
+	if last := strings.LastIndex(body, "```"); last >= 0 {
+		body = body[:last]
+	}
 	return strings.TrimSpace(body)
 }

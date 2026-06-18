@@ -610,10 +610,10 @@ func TestAnthropicDefaultModel(t *testing.T) {
 // for fact/entity extraction parse failures when the model would otherwise
 // wrap its JSON output in markdown code fences.
 func TestAnthropicJSONModeForcesTool(t *testing.T) {
-	var gotReq anthropicMessagesRequest
+	var receivedReq anthropicMessagesRequest
 	srv := newAnthropicTestServer(t, map[string]http.HandlerFunc{
 		"/v1/messages": func(w http.ResponseWriter, r *http.Request) {
-			if err := json.NewDecoder(r.Body).Decode(&gotReq); err != nil {
+			if err := json.NewDecoder(r.Body).Decode(&receivedReq); err != nil {
 				http.Error(w, err.Error(), http.StatusBadRequest)
 				return
 			}
@@ -622,7 +622,7 @@ func TestAnthropicJSONModeForcesTool(t *testing.T) {
 				ID:         "msg_test_tool",
 				Type:       "message",
 				Role:       "assistant",
-				Model:      gotReq.Model,
+				Model:      receivedReq.Model,
 				StopReason: "tool_use",
 				Content: []anthropicContentBlock{{
 					Type:  "tool_use",
@@ -652,13 +652,37 @@ func TestAnthropicJSONModeForcesTool(t *testing.T) {
 		t.Fatalf("Complete() error = %v", err)
 	}
 
-	// Request must have one tool with the canonical name and a forced
-	// tool_choice pointing at it.
-	if len(gotReq.Tools) != 1 || gotReq.Tools[0].Name != jsonEmitToolName {
-		t.Fatalf("expected single forced %q tool in request; got %+v", jsonEmitToolName, gotReq.Tools)
+	// Request must have one forced tool with the canonical name.
+	if len(receivedReq.Tools) != 1 {
+		t.Fatalf("expected exactly one tool in request; got %d (%+v)", len(receivedReq.Tools), receivedReq.Tools)
 	}
-	if gotReq.ToolChoice == nil || gotReq.ToolChoice.Type != "tool" || gotReq.ToolChoice.Name != jsonEmitToolName {
-		t.Fatalf("expected tool_choice {type:tool, name:%q}; got %+v", jsonEmitToolName, gotReq.ToolChoice)
+	if receivedReq.Tools[0].Name != jsonEmitToolName {
+		t.Errorf("tool name = %q, want %q", receivedReq.Tools[0].Name, jsonEmitToolName)
+	}
+
+	// input_schema must be the generic-object shape that accepts any JSON
+	// object — a future refactor that closes the schema would break every
+	// extraction caller, so assert it explicitly.
+	schema := receivedReq.Tools[0].InputSchema
+	if schema["type"] != "object" {
+		t.Errorf("input_schema.type = %v, want \"object\"", schema["type"])
+	}
+	if schema["additionalProperties"] != true {
+		t.Errorf("input_schema.additionalProperties = %v, want true", schema["additionalProperties"])
+	}
+	if _, ok := schema["properties"]; !ok {
+		t.Errorf("input_schema.properties must be present (some Anthropic-compatible relays require it)")
+	}
+
+	// tool_choice must force this specific tool.
+	if receivedReq.ToolChoice == nil {
+		t.Fatal("tool_choice = nil, want forced tool")
+	}
+	if receivedReq.ToolChoice.Type != "tool" {
+		t.Errorf("tool_choice.type = %q, want \"tool\"", receivedReq.ToolChoice.Type)
+	}
+	if receivedReq.ToolChoice.Name != jsonEmitToolName {
+		t.Errorf("tool_choice.name = %q, want %q", receivedReq.ToolChoice.Name, jsonEmitToolName)
 	}
 
 	// Response content must be the tool_use input, surfaced as clean JSON.
@@ -671,19 +695,67 @@ func TestAnthropicJSONModeForcesTool(t *testing.T) {
 	}
 }
 
+// TestAnthropicJSONModePreambleDropped covers the model preamble case:
+// claude-haiku-4-5 sometimes prepends a short "Sure, here:" text block
+// before the forced tool_use. Concatenating that onto the JSON would
+// break json.Unmarshal at the caller; the adapter must prefer the
+// tool_use input exclusively when JSONMode is set.
+func TestAnthropicJSONModePreambleDropped(t *testing.T) {
+	srv := newAnthropicTestServer(t, map[string]http.HandlerFunc{
+		"/v1/messages": func(w http.ResponseWriter, r *http.Request) {
+			resp := anthropicMessagesResponse{
+				ID:         "msg_preamble",
+				Type:       "message",
+				Role:       "assistant",
+				Model:      "claude-haiku-4-5",
+				StopReason: "tool_use",
+				Content: []anthropicContentBlock{
+					{Type: "text", Text: "Sure, here you go:"},
+					{
+						Type:  "tool_use",
+						ID:    "toolu_p",
+						Name:  jsonEmitToolName,
+						Input: json.RawMessage(`{"facts":[]}`),
+					},
+				},
+			}
+			w.Header().Set("Content-Type", "application/json")
+			_ = json.NewEncoder(w).Encode(resp)
+		},
+	})
+	defer srv.Close()
+
+	p := NewAnthropicProvider(AnthropicConfig{
+		APIKey:       "test-key",
+		DefaultModel: "claude-haiku-4-5",
+		BaseURL:      srv.URL,
+	})
+
+	resp, err := p.Complete(context.Background(), &CompletionRequest{
+		Messages: []Message{{Role: "user", Content: "extract"}},
+		JSONMode: true,
+	})
+	if err != nil {
+		t.Fatalf("Complete() error = %v", err)
+	}
+	if resp.Content != `{"facts":[]}` {
+		t.Errorf("Content = %q, want %q", resp.Content, `{"facts":[]}`)
+	}
+}
+
 // TestAnthropicJSONModeUnsetDoesNotForceTool ensures non-extraction callers
 // still get plain-text completions and never see tools/tool_choice on the
 // wire — the structural change is opt-in via JSONMode only.
 func TestAnthropicJSONModeUnsetDoesNotForceTool(t *testing.T) {
-	var gotReq anthropicMessagesRequest
+	var receivedReq anthropicMessagesRequest
 	srv := newAnthropicTestServer(t, map[string]http.HandlerFunc{
 		"/v1/messages": func(w http.ResponseWriter, r *http.Request) {
-			_ = json.NewDecoder(r.Body).Decode(&gotReq)
+			_ = json.NewDecoder(r.Body).Decode(&receivedReq)
 			resp := anthropicMessagesResponse{
 				ID:         "msg_no_tool",
 				Type:       "message",
 				Role:       "assistant",
-				Model:      gotReq.Model,
+				Model:      receivedReq.Model,
 				StopReason: "end_turn",
 				Content: []anthropicContentBlock{{
 					Type: "text", Text: "hello",
@@ -707,9 +779,9 @@ func TestAnthropicJSONModeUnsetDoesNotForceTool(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Complete() error = %v", err)
 	}
-	if len(gotReq.Tools) != 0 || gotReq.ToolChoice != nil {
+	if len(receivedReq.Tools) != 0 || receivedReq.ToolChoice != nil {
 		t.Fatalf("expected no tools/tool_choice on non-JSONMode request; got tools=%v, tool_choice=%+v",
-			gotReq.Tools, gotReq.ToolChoice)
+			receivedReq.Tools, receivedReq.ToolChoice)
 	}
 	if resp.Content != "hello" {
 		t.Errorf("Content = %q, want %q", resp.Content, "hello")

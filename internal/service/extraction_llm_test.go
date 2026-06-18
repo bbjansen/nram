@@ -182,8 +182,8 @@ func TestStripCodeFence(t *testing.T) {
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			if got := stripCodeFence(tc.in); got != tc.want {
-				t.Errorf("stripCodeFence(%q) = %q, want %q", tc.in, got, tc.want)
+			if got := StripCodeFence(tc.in); got != tc.want {
+				t.Errorf("StripCodeFence(%q) = %q, want %q", tc.in, got, tc.want)
 			}
 		})
 	}
@@ -193,7 +193,7 @@ func TestStripCodeFence(t *testing.T) {
 // mode: Claude (haiku via OAuth proxy) returns the fact array wrapped in a
 // ```json fence despite the prompt's "no markdown fences" instruction, and
 // the parser previously errored with `invalid character '` + "`" + `'`.
-// With stripCodeFence applied this now parses cleanly.
+// With StripCodeFence applied this now parses cleanly.
 func TestParseFacts_FromMarkdownFencedResponse(t *testing.T) {
 	raw := "```json\n[" +
 		`{"fact":"Paris is the capital of France"},` +

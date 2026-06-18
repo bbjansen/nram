@@ -304,13 +304,9 @@ type rawDecision struct {
 // parseIngestionDecision extracts the decision JSON from an LLM response.
 // JSONMode is requested on the call so the body is generally valid JSON, but
 // some providers wrap output in markdown fences when JSON mode is unsupported;
-// strip a leading fence defensively.
+// strip a leading fence defensively via the shared helper.
 func parseIngestionDecision(raw string) (*rawDecision, error) {
-	raw = strings.TrimSpace(raw)
-	raw = strings.TrimPrefix(raw, "```json")
-	raw = strings.TrimPrefix(raw, "```")
-	raw = strings.TrimSuffix(raw, "```")
-	raw = strings.TrimSpace(raw)
+	raw = service.StripCodeFence(raw)
 	if raw == "" {
 		return nil, fmt.Errorf("empty decision response")
 	}

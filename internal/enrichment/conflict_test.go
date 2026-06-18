@@ -492,12 +492,21 @@ func TestParseConflictResponse_CleanJSON(t *testing.T) {
 }
 
 func TestParseConflictResponse_FencedJSON(t *testing.T) {
-	// With JSON mode enabled, LLM output should never contain markdown fences.
-	// The parser no longer strips fences, so fenced input is treated as invalid.
+	// Defensive: even with JSONMode requested at the call site, providers
+	// without a JSON-mode equivalent (Ollama variants, Anthropic-compatible
+	// relays that drop the forced tool_use) sometimes wrap output in
+	// ```json fences. parseConflictResponse now delegates to
+	// service.StripCodeFence to defend against this without prompt changes.
 	raw := "```json\n{\"contradicts\": false, \"explanation\": \"No conflict\"}\n```"
-	_, _, err := parseConflictResponse(raw)
-	if err == nil {
-		t.Error("expected error for markdown-fenced input (JSON mode makes fence stripping unnecessary)")
+	contradicts, explanation, err := parseConflictResponse(raw)
+	if err != nil {
+		t.Fatalf("expected fenced input to parse cleanly; got err=%v", err)
+	}
+	if contradicts {
+		t.Errorf("contradicts = true, want false")
+	}
+	if explanation != "No conflict" {
+		t.Errorf("explanation = %q, want %q", explanation, "No conflict")
 	}
 }
 
