@@ -210,7 +210,7 @@ func ExtractFactsLLM(
 		return nil, buildExtractionFailure(ExtractionPhaseFact, ExtractionReasonParseFailed, parseErr.Error(), resp, llm.Name())
 	}
 
-	if partial && len(facts) == 0 && resp.FinishReason == "length" {
+	if partial && len(facts) == 0 && provider.IsTruncated(resp.FinishReason) {
 		return nil, buildExtractionFailure(ExtractionPhaseFact, ExtractionReasonLengthNoRecover,
 			"fact extraction hit max_tokens and longest-valid-prefix recovery yielded zero facts",
 			resp, llm.Name())
@@ -253,7 +253,7 @@ func ExtractEntitiesLLM(
 
 	emptyResult := result == nil ||
 		(len(result.Entities) == 0 && len(result.Relationships) == 0)
-	if partial && emptyResult && resp.FinishReason == "length" {
+	if partial && emptyResult && provider.IsTruncated(resp.FinishReason) {
 		return nil, buildExtractionFailure(ExtractionPhaseEntity, ExtractionReasonLengthNoRecover,
 			"entity extraction hit max_tokens and longest-valid-prefix recovery yielded zero entities",
 			resp, llm.Name())
@@ -559,12 +559,19 @@ func streamRelationArray(dec *json.Decoder) []ExtractedRelation {
 	return out
 }
 
-// StripCodeFence trims surrounding whitespace and removes a leading
-// triple-backtick fence (with optional language tag like ```json) and a
-// matching trailing ``` fence. Trailing prose after the closing fence is
-// also discarded — the closing fence is located by LastIndex so a model
-// that emits "Here you go:\n```json\n{...}\n```\nLet me know if…" still
-// yields just `{...}`.
+// StripCodeFence trims a UTF-8 BOM and surrounding whitespace, then removes a
+// leading triple-backtick or triple-tilde fence (with optional language tag
+// like ```json) and a matching trailing fence. Trailing prose after the
+// closing fence is discarded — the closing fence is located by the FIRST
+// line-anchored "\n```" (or "\n~~~") so a second fenced block in the trailing
+// prose ("FYI: ```py\nprint(1)\n```") does not leak into the body.
+//
+// Also recovers from a preamble before the fence: if the input doesn't start
+// with a fence but contains one at a line start ("Here you go:\n```json\n…"),
+// the function re-anchors at that line.
+//
+// Single-line payloads carry the language tag inline (e.g. ```json{"x":1}```);
+// the tag is stripped before the body is returned.
 //
 // Use it anywhere extraction-style JSON output is parsed from an LLM
 // response: parseFacts / parseEntities, the dreaming alignment/novelty/
@@ -576,21 +583,67 @@ func streamRelationArray(dec *json.Decoder) []ExtractedRelation {
 //
 // Inputs without a fence are returned trimmed.
 func StripCodeFence(s string) string {
+	// Strip UTF-8 BOM if present before any whitespace trimming.
+	s = strings.TrimPrefix(s, "\ufeff")
 	s = strings.TrimSpace(s)
-	if !strings.HasPrefix(s, "```") {
-		return s
+
+	// Detect fence flavor at the start; if absent, try to re-anchor at the
+	// first line-anchored fence (the docstring promises preamble support).
+	fence, ok := detectLeadingFence(s)
+	if !ok {
+		if i := strings.Index(s, "\n```"); i >= 0 {
+			s = s[i+1:]
+			fence = "```"
+		} else if i := strings.Index(s, "\n~~~"); i >= 0 {
+			s = s[i+1:]
+			fence = "~~~"
+		} else {
+			return s
+		}
 	}
-	// Drop the opening fence line, which may carry a language hint.
+
 	nl := strings.IndexByte(s, '\n')
 	if nl < 0 {
-		// Single-line fenced payload like ```{"x":1}``` — strip both ends.
-		body := strings.TrimPrefix(s, "```")
-		body = strings.TrimSuffix(body, "```")
+		// Single-line fenced payload like ```{"x":1}``` or ```json{"x":1}```.
+		body := strings.TrimPrefix(s, fence)
+		body = trimLanguageTag(body)
+		body = strings.TrimSuffix(body, fence)
 		return strings.TrimSpace(body)
 	}
+
+	// Multi-line: drop the opener line (carries any language hint), then
+	// search for the FIRST line-anchored closing fence — not LastIndex — so
+	// trailing prose containing another fenced block does not bleed into the
+	// body.
 	body := s[nl+1:]
-	if last := strings.LastIndex(body, "```"); last >= 0 {
-		body = body[:last]
+	if idx := strings.Index(body, "\n"+fence); idx >= 0 {
+		body = body[:idx]
+	} else {
+		// No line-anchored close; tolerate a bare trailing fence (no leading
+		// newline) and otherwise treat the rest as the body (truncated stream).
+		body = strings.TrimSuffix(body, fence)
 	}
 	return strings.TrimSpace(body)
+}
+
+// detectLeadingFence reports the fence marker that opens s (``` or ~~~), or
+// false when s has no leading fence.
+func detectLeadingFence(s string) (string, bool) {
+	switch {
+	case strings.HasPrefix(s, "```"):
+		return "```", true
+	case strings.HasPrefix(s, "~~~"):
+		return "~~~", true
+	default:
+		return "", false
+	}
+}
+
+// trimLanguageTag drops a leading alphanumeric language hint like "json" or
+// "json5" that appears immediately after the opening fence on a single-line
+// payload, e.g. ```json{"x":1}``` → {"x":1}```.
+func trimLanguageTag(s string) string {
+	return strings.TrimLeftFunc(s, func(r rune) bool {
+		return (r >= 'a' && r <= 'z') || (r >= 'A' && r <= 'Z') || (r >= '0' && r <= '9')
+	})
 }

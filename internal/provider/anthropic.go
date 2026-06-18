@@ -11,6 +11,26 @@ import (
 	"time"
 )
 
+// Synthetic tool used to coerce a forced JSON response (Anthropic's nearest
+// equivalent of OpenAI's response_format: json_object). Captured at package
+// scope so each JSONMode call reuses one slice/map allocation.
+var (
+	anthropicJSONEmitInputSchema = map[string]any{
+		"type":                 "object",
+		"properties":           map[string]any{},
+		"additionalProperties": true,
+	}
+	anthropicJSONEmitTools = []anthropicTool{{
+		Name:        jsonEmitToolName,
+		Description: "Emit the structured response as a JSON object. The arguments to this tool ARE the response.",
+		InputSchema: anthropicJSONEmitInputSchema,
+	}}
+	anthropicJSONEmitToolChoice = &anthropicToolChoice{
+		Type: "tool",
+		Name: jsonEmitToolName,
+	}
+)
+
 // AnthropicConfig holds the configuration for an Anthropic provider.
 type AnthropicConfig struct {
 	// APIKey is the API key for authentication (passed via x-api-key header).
@@ -236,19 +256,8 @@ func (p *AnthropicProvider) Complete(ctx context.Context, req *CompletionRequest
 		// shape. The empty `properties: {}` map is harmless on the canonical
 		// Anthropic API and avoids a 400 on stricter Anthropic-compatible
 		// relays that require the key to be present.
-		body.Tools = []anthropicTool{{
-			Name:        jsonEmitToolName,
-			Description: "Emit the structured response as a JSON object. The arguments to this tool ARE the response.",
-			InputSchema: map[string]any{
-				"type":                 "object",
-				"properties":           map[string]any{},
-				"additionalProperties": true,
-			},
-		}}
-		body.ToolChoice = &anthropicToolChoice{
-			Type: "tool",
-			Name: jsonEmitToolName,
-		}
+		body.Tools = anthropicJSONEmitTools
+		body.ToolChoice = anthropicJSONEmitToolChoice
 	}
 
 	var msgResp anthropicMessagesResponse
@@ -263,13 +272,34 @@ func (p *AnthropicProvider) Complete(ctx context.Context, req *CompletionRequest
 	// preamble like "Sure, here you go:") is dropped — concatenating it onto
 	// the JSON would defeat the whole point. Plain text blocks (the
 	// non-JSONMode path) are concatenated as before.
+	//
+	// If JSONMode was requested but the response carries no usable
+	// emit_json tool_use block (a safety refusal that arrives as text,
+	// max_tokens before the tool_use payload ends, or a relay that strips
+	// tools), we fail loudly rather than returning empty Content — the
+	// caller's parser would otherwise short-circuit on raw=="" and silently
+	// emit a zero-result envelope with no error, hiding the failure.
 	var content strings.Builder
 	if req.JSONMode {
+		ok := false
 		for _, block := range msgResp.Content {
-			if block.Type == "tool_use" && block.Name == jsonEmitToolName && len(block.Input) > 0 {
-				content.Write(block.Input)
-				break
+			if block.Type != "tool_use" || block.Name != jsonEmitToolName {
+				continue
 			}
+			trimmed := bytes.TrimSpace(block.Input)
+			if len(trimmed) == 0 || bytes.Equal(trimmed, []byte("null")) {
+				continue
+			}
+			content.Write(trimmed)
+			ok = true
+			break
+		}
+		if !ok {
+			return nil, fmt.Errorf(
+				"anthropic: JSONMode response missing %q tool_use block (stop_reason=%q, blocks=%d, preview=%q)",
+				jsonEmitToolName, msgResp.StopReason, len(msgResp.Content),
+				anthropicTextPreview(msgResp.Content),
+			)
 		}
 	} else {
 		for _, block := range msgResp.Content {
@@ -294,6 +324,31 @@ func (p *AnthropicProvider) Complete(ctx context.Context, req *CompletionRequest
 			TotalTokens:      promptTokens + msgResp.Usage.OutputTokens,
 		},
 	}, nil
+}
+
+// anthropicTextPreview concatenates leading text blocks from a response and
+// trims to a short preview for inclusion in JSONMode-missing error messages.
+// Used only on the JSONMode error path; safe to truncate aggressively.
+func anthropicTextPreview(blocks []anthropicContentBlock) string {
+	const maxPreview = 200
+	var b strings.Builder
+	for _, blk := range blocks {
+		if blk.Type != "text" || blk.Text == "" {
+			continue
+		}
+		if b.Len() > 0 {
+			b.WriteByte(' ')
+		}
+		b.WriteString(blk.Text)
+		if b.Len() >= maxPreview {
+			break
+		}
+	}
+	out := strings.TrimSpace(b.String())
+	if len(out) > maxPreview {
+		out = out[:maxPreview] + "…"
+	}
+	return out
 }
 
 // Name returns the provider identifier.

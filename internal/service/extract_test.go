@@ -785,7 +785,7 @@ func TestParseEntities_CleanJSON(t *testing.T) {
 
 func TestParseEntities_MarkdownFenced(t *testing.T) {
 	// Defensive: as for facts, accept fenced input from non-compliant
-	// providers/models. stripCodeFence removes the leading/trailing fence
+	// providers/models. StripCodeFence removes the leading/trailing fence
 	// before json.Unmarshal so the structured shape parses cleanly.
 	input := "```json\n{\"entities\":[{\"name\":\"Python\",\"type\":\"tech\",\"properties\":{}}],\"relationships\":[]}\n```"
 	result, _, err := parseEntities(input)

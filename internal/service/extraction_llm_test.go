@@ -173,12 +173,36 @@ func TestStripCodeFence(t *testing.T) {
 		{"no fence with whitespace", "  \n{\"x\":1}\n", `{"x":1}`},
 		{"json language tag", "```json\n{\"x\":1}\n```", `{"x":1}`},
 		{"bare fence", "```\n[1,2,3]\n```", `[1,2,3]`},
-		{"single-line fence", "```{\"x\":1}```", `{"x":1}`},
+		{"single-line bare fence", "```{\"x\":1}```", `{"x":1}`},
+		// Single-line fence with a language tag inline (a documented Ollama
+		// qwen variant). The tag must be stripped before the body is returned.
+		{"single-line fence with language tag", "```json{\"x\":1}```", `{"x":1}`},
 		{"trailing prose stripped via suffix", "```json\n{\"x\":1}\n```\n", `{"x":1}`},
 		{"leading whitespace before fence", "  \n```json\n{\"facts\":[]}\n```", `{"facts":[]}`},
 		{"no closing fence (truncated stream)", "```json\n{\"x\":1}", `{"x":1}`},
 		{"empty input", "", ""},
 		{"empty after trim", "   \n  ", ""},
+		// Preamble before fence — docstring claims this is handled by
+		// re-anchoring at the first line-anchored fence.
+		{
+			"preamble before fence",
+			"Here you go:\n```json\n{\"x\":1}\n```\nLet me know if you need more.",
+			`{"x":1}`,
+		},
+		// Trailing prose after the closing fence may itself contain another
+		// fenced block. LastIndex would drag the prose into the body and
+		// break json.Unmarshal; the helper now searches for the FIRST
+		// line-anchored closing fence after the opener.
+		{
+			"trailing prose with a second fence",
+			"```json\n{\"a\":1}\n```\nFYI: ```py\nprint(1)\n```",
+			`{"a":1}`,
+		},
+		// Tilde fences (CommonMark §4.5) are uncommon but real (Windows
+		// Ollama, some self-hosted relays).
+		{"tilde fence", "~~~json\n{\"x\":1}\n~~~", `{"x":1}`},
+		// UTF-8 BOM at the very start (some Windows / relay paths).
+		{"bom prefix", "\ufeff```json\n{\"x\":1}\n```", `{"x":1}`},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {

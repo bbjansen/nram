@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"testing"
 	"time"
 )
@@ -692,6 +693,90 @@ func TestAnthropicJSONModeForcesTool(t *testing.T) {
 	}
 	if resp.FinishReason != "tool_use" {
 		t.Errorf("FinishReason = %q, want tool_use", resp.FinishReason)
+	}
+}
+
+// TestAnthropicJSONModeErrorsWhenToolUseMissing pins the documented behavior
+// of JSONMode=true responses that don't carry a usable `emit_json` tool_use
+// block: the adapter must surface a structured error rather than returning
+// empty Content. An empty Content would silently short-circuit the caller's
+// parser (parseFacts/parseEntities treat raw=="" as a zero-result envelope
+// with no error), hiding refusals, max_tokens truncations before the tool
+// block, and relay strips of `tools`. Three variants are covered.
+func TestAnthropicJSONModeErrorsWhenToolUseMissing(t *testing.T) {
+	cases := []struct {
+		name   string
+		blocks []anthropicContentBlock
+		stop   string
+	}{
+		{
+			name: "text-only refusal",
+			blocks: []anthropicContentBlock{
+				{Type: "text", Text: "I cannot help with that."},
+			},
+			stop: "end_turn",
+		},
+		{
+			name: "tool_use with wrong name",
+			blocks: []anthropicContentBlock{
+				{Type: "tool_use", ID: "toolu_x", Name: "some_other_tool", Input: json.RawMessage(`{"x":1}`)},
+			},
+			stop: "tool_use",
+		},
+		{
+			name: "tool_use with empty Input",
+			blocks: []anthropicContentBlock{
+				{Type: "tool_use", ID: "toolu_x", Name: jsonEmitToolName, Input: json.RawMessage(``)},
+			},
+			stop: "tool_use",
+		},
+		{
+			name: "tool_use with literal null Input",
+			blocks: []anthropicContentBlock{
+				{Type: "tool_use", ID: "toolu_x", Name: jsonEmitToolName, Input: json.RawMessage(`null`)},
+			},
+			stop: "tool_use",
+		},
+		{
+			name:   "no blocks at all",
+			blocks: []anthropicContentBlock{},
+			stop:   "end_turn",
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			srv := newAnthropicTestServer(t, map[string]http.HandlerFunc{
+				"/v1/messages": func(w http.ResponseWriter, r *http.Request) {
+					resp := anthropicMessagesResponse{
+						ID:         "msg_missing",
+						Type:       "message",
+						Role:       "assistant",
+						Model:      "claude-haiku-4-5",
+						StopReason: tc.stop,
+						Content:    tc.blocks,
+					}
+					w.Header().Set("Content-Type", "application/json")
+					_ = json.NewEncoder(w).Encode(resp)
+				},
+			})
+			defer srv.Close()
+
+			p := NewAnthropicProvider(AnthropicConfig{
+				APIKey:       "test-key",
+				DefaultModel: "claude-haiku-4-5",
+				BaseURL:      srv.URL,
+			})
+			_, err := p.Complete(context.Background(), &CompletionRequest{
+				Messages: []Message{{Role: "user", Content: "extract"}},
+				JSONMode: true,
+			})
+			if err == nil {
+				t.Fatalf("expected error when JSONMode response carries no usable emit_json tool_use block; got nil")
+			}
+			if !strings.Contains(err.Error(), "JSONMode") || !strings.Contains(err.Error(), jsonEmitToolName) {
+				t.Errorf("error should mention JSONMode and the tool name; got %q", err)
+			}
+		})
 	}
 }
 
